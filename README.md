@@ -66,4 +66,4 @@ CREATE INDEX idx_ip_ranges_lookup ON ip_ranges (version, end_ip);
 
 ## 隐私
 
-后台展示时 IP 会做匿名化处理（IPv4 隐藏后两段、IPv6 隐藏低位），与参考插件一致。
+后台仅管理员可见，访客列表展示完整 IP，便于排查真实来源。数据存储在插件独立数据库中，可通过保留天数设置定期清理。

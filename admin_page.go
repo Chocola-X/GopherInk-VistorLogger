@@ -154,32 +154,13 @@ func buildRecentRows(lang string, records []visitRecord) []recentRow {
 		}
 		rows = append(rows, recentRow{
 			Time:     time.Unix(v.Created, 0).Format("2006-01-02 15:04:05"),
-			IP:       maskIP(v.IP),
+			IP:       v.IP,
 			Location: location,
 			Path:     v.Path,
 			Bot:      v.Bot,
 		})
 	}
 	return rows
-}
-
-// maskIP anonymizes an address for display: the last IPv4 octet or the lower
-// IPv6 halves are hidden, matching the reference plugin's privacy behavior.
-func maskIP(ip string) string {
-	ip = strings.TrimSpace(ip)
-	if strings.Contains(ip, ".") {
-		parts := strings.Split(ip, ".")
-		if len(parts) == 4 {
-			return parts[0] + "." + parts[1] + ".*.*"
-		}
-	}
-	if strings.Contains(ip, ":") {
-		parts := strings.Split(ip, ":")
-		if len(parts) > 2 {
-			return parts[0] + ":" + parts[1] + ":*"
-		}
-	}
-	return ip
 }
 
 func nonEmpty(values ...string) []string {
