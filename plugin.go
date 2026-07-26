@@ -89,9 +89,9 @@ func (visitorLogger) DatabaseVersion() int { return 1 }
 
 func (visitorLogger) ConfigSchema() []plugin.FieldSchema {
 	return []plugin.FieldSchema{
-		{Name: "enabled", Label: "Enable visit logging", Group: "General", Type: plugin.FieldSwitch, Default: "1",
+		{Name: "enabled", Label: "Enable visit logging", Group: "General", Type: plugin.FieldCheckbox, Default: "1",
 			Description: "Record front-end visits. Disabling stops new records without deleting existing data.", Wide: true},
-		{Name: "log_bots", Label: "Record known crawlers", Group: "General", Type: plugin.FieldSwitch, Default: "1",
+		{Name: "log_bots", Label: "Record known crawlers", Group: "General", Type: plugin.FieldCheckbox, Default: "1",
 			Description: "When on, crawler visits are recorded and tagged; when off, they are skipped.", Wide: true},
 		{Name: "retention_days", Label: "Retention days", Group: "General", Type: plugin.FieldNumber, Default: "0",
 			Min: "0", Max: "3650", Step: "1", Description: "Delete records older than this many days before each panel load. 0 keeps everything."},

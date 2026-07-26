@@ -36,7 +36,6 @@ type statsPageData struct {
 	WindowDays  int
 	HasData     bool
 	GeoActive   bool
-	ChartJSON   htmltemplate.JS
 	ChartSrcDoc htmltemplate.HTMLAttr
 }
 
@@ -136,8 +135,7 @@ func (visitorLogger) RenderAdminPage(ctx context.Context, rt *plugin.Runtime, pa
 		WindowDays:  statsWindowDays,
 		HasData:     summary.Total > 0,
 		GeoActive:   geoActive,
-		ChartJSON:   htmltemplate.JS(chartJSON),
-		ChartSrcDoc: htmltemplate.HTMLAttr(`srcdoc="` + htmltemplate.HTMLEscapeString(buildChartSrcDoc(lang)) + `"`),
+		ChartSrcDoc: htmltemplate.HTMLAttr(`srcdoc="` + htmltemplate.HTMLEscapeString(buildChartSrcDoc(lang, string(chartJSON))) + `"`),
 	}
 
 	var out bytes.Buffer
@@ -231,21 +229,6 @@ var statsTemplate = htmltemplate.Must(htmltemplate.New("stats").Funcs(htmltempla
 
   {{if .HasData}}
   <iframe class="vl-charts" title="{{T .Lang "Visitor charts"}}" sandbox="allow-scripts" referrerpolicy="no-referrer" {{.ChartSrcDoc}}></iframe>
-  <script type="application/json" data-vl-chart-data>{{.ChartJSON}}</script>
-  <script>
-  (function () {
-    var holder = document.currentScript.previousElementSibling;
-    var frame = document.querySelector('.vl-charts');
-    if (!frame || !holder) return;
-    function post() {
-      try { frame.contentWindow.postMessage(holder.textContent, '*'); } catch (e) {}
-    }
-    if (frame.contentWindow && frame.contentDocument && frame.contentDocument.readyState === 'complete') {
-      post();
-    }
-    frame.addEventListener('load', post);
-  })();
-  </script>
 
   <mdui-card variant="outlined" class="vl-recent">
     <table class="vl-table">
@@ -279,23 +262,26 @@ var statsTemplate = htmltemplate.Must(htmltemplate.New("stats").Funcs(htmltempla
 .vl-summary-card { display: flex; flex-direction: column; gap: 4px; padding: 16px; }
 .vl-summary-value { font-size: 1.8rem; font-weight: 600; }
 .vl-summary-label { color: rgba(0,0,0,.6); font-size: .85rem; }
-.vl-charts { width: 100%; height: 760px; border: 0; border-radius: 12px; background: transparent; }
+.vl-panel { width: 100%; }
+.vl-charts { display: block; width: 100%; height: 760px; border: 0; border-radius: 12px; background: transparent; }
 .vl-note { margin: 12px 0; }
-.vl-recent { margin-top: 18px; padding: 8px; overflow-x: auto; }
-.vl-table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+.vl-recent { display: block; width: 100%; box-sizing: border-box; margin-top: 18px; padding: 8px; overflow-x: auto; }
+.vl-table { width: 100%; table-layout: auto; border-collapse: collapse; font-size: .88rem; }
 .vl-table th, .vl-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(0,0,0,.08); white-space: nowrap; }
-.vl-table td:last-child { white-space: normal; word-break: break-all; }
+.vl-table th:last-child, .vl-table td:last-child { width: 100%; white-space: normal; word-break: break-all; }
 .vl-bot { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 6px; background: rgba(103,80,164,.14); font-size: .78rem; }
 @media (max-width: 720px) { .vl-summary { grid-template-columns: repeat(2, 1fr); } }
 </style>
 `))
 
-// buildChartSrcDoc returns the self-contained HTML document for the chart
-// iframe. It loads ECharts from a CDN (with a graceful failure message) and
-// renders three charts from data received via postMessage. Because it runs
-// under sandbox="allow-scripts" without allow-same-origin, it cannot reach the
-// admin DOM, cookies, or storage.
-func buildChartSrcDoc(lang string) string {
+// buildChartSrcDoc bakes the chart data directly into the iframe document. The
+// data is embedded as a JSON <script> block rather than delivered via
+// postMessage, so the charts render on first load without depending on any
+// parent-side script. That parent script would not execute when the admin shell
+// swaps this page in via PJAX (inline scripts inserted through innerHTML/DOM do
+// not run), which is why earlier the charts only appeared after a full refresh.
+// The iframe is its own browsing context, so its own scripts always run.
+func buildChartSrcDoc(lang, chartJSON string) string {
 	loadError := T(lang, "Failed to load the chart library. Check the network connection.")
 	return `<!doctype html><html><head><meta charset="utf-8">
 <style>
@@ -313,12 +299,14 @@ func buildChartSrcDoc(lang string) string {
   <div class="cell"><div id="paths" class="chart"></div></div>
 </div>
 <div id="err" class="err" style="display:none">` + htmltemplate.HTMLEscapeString(loadError) + `</div>
+<script id="vl-data" type="application/json">` + chartJSON + `</script>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
 <script>
 (function(){
-  var pending=null;
-  function render(data){
-    if(!window.echarts){ pending=data; return; }
+  var data;
+  try{ data=JSON.parse(document.getElementById('vl-data').textContent); }catch(e){ return; }
+  function render(){
+    if(!window.echarts){ document.getElementById('err').style.display='block'; return; }
     var trend=echarts.init(document.getElementById('trend'));
     trend.setOption({title:{text:data.texts.trend,left:8,top:4,textStyle:{fontSize:14}},
       tooltip:{trigger:'axis'},grid:{left:48,right:16,top:44,bottom:32},
@@ -335,14 +323,9 @@ func buildChartSrcDoc(lang string) string {
       yAxis:{type:'value'},series:[{type:'bar',data:data.pathValues,name:data.texts.visits}]});
     window.addEventListener('resize',function(){trend.resize();country.resize();paths.resize();});
   }
-  window.addEventListener('message',function(e){
-    var data; try{ data=JSON.parse(e.data);}catch(err){return;}
-    render(data);
-  });
-  window.addEventListener('load',function(){
-    if(!window.echarts){ document.getElementById('err').style.display='block'; return; }
-    if(pending){ render(pending); pending=null; }
-  });
+  if(document.readyState==='complete'||document.readyState==='interactive'){ render(); }
+  else{ window.addEventListener('DOMContentLoaded',render); }
+  window.addEventListener('load',function(){ if(window.echarts){ render(); } });
 })();
 </script></body></html>`
 }
