@@ -2,6 +2,7 @@ package visitorlogger
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,32 @@ type visitRecord struct {
 	City      string
 }
 
+// window is an inclusive time range for querying visits. A zero bound is open:
+// Since <= 0 means "from the beginning" and Until <= 0 means "up to now".
+type window struct {
+	Since int64
+	Until int64
+}
+
+// clause returns the "created" range predicate and its bound arguments. It always
+// returns at least "1=1" so callers can append it unconditionally.
+func (w window) clause() (string, []any) {
+	var parts []string
+	var args []any
+	if w.Since > 0 {
+		parts = append(parts, "created >= ?")
+		args = append(args, w.Since)
+	}
+	if w.Until > 0 {
+		parts = append(parts, "created <= ?")
+		args = append(args, w.Until)
+	}
+	if len(parts) == 0 {
+		return "1 = 1", nil
+	}
+	return strings.Join(parts, " AND "), args
+}
+
 // insertVisit stores one visit row. Geolocation is intentionally left out here;
 // it is resolved lazily on the panel side and cached in the geo table.
 func insertVisit(ctx context.Context, rt *plugin.Runtime, v visitRecord) error {
@@ -36,21 +63,41 @@ func insertVisit(ctx context.Context, rt *plugin.Runtime, v visitRecord) error {
 	return err
 }
 
-// deleteOlderThan removes visit rows older than the retention cutoff. A cutoff of
-// zero or below is a no-op so "keep everything" stays cheap.
-func deleteOlderThan(ctx context.Context, rt *plugin.Runtime, days int) error {
-	if days <= 0 {
-		return nil
+// deleteBefore removes visit rows created strictly before the cutoff timestamp
+// and returns how many were deleted. A cutoff of zero or below is a no-op.
+func deleteBefore(ctx context.Context, rt *plugin.Runtime, cutoff int64) (int64, error) {
+	if cutoff <= 0 {
+		return 0, nil
 	}
 	db, err := rt.OpenPluginDatabase(ctx)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	table := rt.DatabaseTableName(visitTable)
+	res, err := db.ExecContext(ctx, rt.RebindSQL(ctx, `DELETE FROM `+table+` WHERE created < ?`), cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// applyAutoClean deletes records older than the configured age when the
+// auto-clean option is enabled. It is best-effort: any error is ignored so a
+// cleanup problem never blocks rendering the panel.
+func applyAutoClean(ctx context.Context, rt *plugin.Runtime, cfg map[string]string) {
+	if cfg["auto_clean"] != "1" {
+		return
+	}
+	days := 0
+	if n, err := strconv.Atoi(strings.TrimSpace(cfg["auto_clean_days"])); err == nil {
+		days = n
+	}
+	if days <= 0 {
+		return
 	}
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).Unix()
-	table := rt.DatabaseTableName(visitTable)
-	query := rt.RebindSQL(ctx, `DELETE FROM `+table+` WHERE created < ?`)
-	_, err = db.ExecContext(ctx, query, cutoff)
-	return err
+	_, _ = deleteBefore(ctx, rt, cutoff)
 }
 
 // summaryCounts holds the headline metrics shown on the panel.
@@ -61,15 +108,16 @@ type summaryCounts struct {
 	Bots      int64
 }
 
-func loadSummary(ctx context.Context, rt *plugin.Runtime, since int64) (summaryCounts, error) {
+func loadSummary(ctx context.Context, rt *plugin.Runtime, w window) (summaryCounts, error) {
 	db, err := rt.OpenPluginDatabase(ctx)
 	if err != nil {
 		return summaryCounts{}, err
 	}
 	table := rt.DatabaseTableName(visitTable)
+	where, args := w.clause()
 	var out summaryCounts
 	row := db.QueryRowContext(ctx, rt.RebindSQL(ctx,
-		`SELECT COUNT(*), COUNT(DISTINCT ip), COALESCE(SUM(CASE WHEN bot <> '' THEN 1 ELSE 0 END), 0) FROM `+table+` WHERE created >= ?`), since)
+		`SELECT COUNT(*), COUNT(DISTINCT ip), COALESCE(SUM(CASE WHEN bot <> '' THEN 1 ELSE 0 END), 0) FROM `+table+` WHERE `+where), args...)
 	if err := row.Scan(&out.Total, &out.UniqueIPs, &out.Bots); err != nil {
 		return summaryCounts{}, err
 	}
@@ -87,22 +135,25 @@ type countPair struct {
 	Count int64
 }
 
-func loadTopPaths(ctx context.Context, rt *plugin.Runtime, since int64, limit int) ([]countPair, error) {
+func loadTopPaths(ctx context.Context, rt *plugin.Runtime, w window, limit int) ([]countPair, error) {
 	table := rt.DatabaseTableName(visitTable)
+	where, args := w.clause()
+	args = append(args, limit)
 	return loadGroupedCounts(ctx, rt,
-		`SELECT path, COUNT(*) AS c FROM `+table+` WHERE created >= ? GROUP BY path ORDER BY c DESC LIMIT ?`,
-		since, limit)
+		`SELECT path, COUNT(*) AS c FROM `+table+` WHERE `+where+` GROUP BY path ORDER BY c DESC LIMIT ?`,
+		args...)
 }
 
 // loadDailyTrend returns visit counts per day for the window, oldest first.
-func loadDailyTrend(ctx context.Context, rt *plugin.Runtime, since int64) ([]countPair, error) {
+func loadDailyTrend(ctx context.Context, rt *plugin.Runtime, w window) ([]countPair, error) {
 	db, err := rt.OpenPluginDatabase(ctx)
 	if err != nil {
 		return nil, err
 	}
 	table := rt.DatabaseTableName(visitTable)
+	where, args := w.clause()
 	rows, err := db.QueryContext(ctx, rt.RebindSQL(ctx,
-		`SELECT created FROM `+table+` WHERE created >= ? ORDER BY created ASC`), since)
+		`SELECT created FROM `+table+` WHERE `+where+` ORDER BY created ASC`), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -155,17 +206,19 @@ func loadGroupedCounts(ctx context.Context, rt *plugin.Runtime, query string, ar
 
 // distinctUnresolvedIPs returns IPs that appear in the window but have no cached
 // location yet, so the panel only resolves what it needs.
-func distinctUnresolvedIPs(ctx context.Context, rt *plugin.Runtime, since int64, limit int) ([]string, error) {
+func distinctUnresolvedIPs(ctx context.Context, rt *plugin.Runtime, w window, limit int) ([]string, error) {
 	db, err := rt.OpenPluginDatabase(ctx)
 	if err != nil {
 		return nil, err
 	}
 	visits := rt.DatabaseTableName(visitTable)
 	geo := rt.DatabaseTableName(geoTable)
+	where, args := prefixedClause(w, "v.")
+	args = append(args, limit)
 	query := rt.RebindSQL(ctx,
 		`SELECT DISTINCT v.ip FROM `+visits+` v LEFT JOIN `+geo+` g ON g.ip = v.ip `+
-			`WHERE v.created >= ? AND g.ip IS NULL LIMIT ?`)
-	rows, err := db.QueryContext(ctx, query, since, limit)
+			`WHERE `+where+` AND g.ip IS NULL LIMIT ?`)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +232,16 @@ func distinctUnresolvedIPs(ctx context.Context, rt *plugin.Runtime, since int64,
 		out = append(out, ip)
 	}
 	return out, rows.Err()
+}
+
+// prefixedClause is window.clause with a table alias applied to the column, for
+// joined queries where "created" must be qualified.
+func prefixedClause(w window, prefix string) (string, []any) {
+	where, args := w.clause()
+	if where == "1 = 1" {
+		return where, args
+	}
+	return strings.ReplaceAll(where, "created", prefix+"created"), args
 }
 
 // upsertGeo stores a resolved location for an IP. A blank location is still
@@ -202,18 +265,20 @@ func upsertGeo(ctx context.Context, rt *plugin.Runtime, loc ipLocation) error {
 // loadCountryCounts groups visits by cached country for the location chart.
 // Visits without a cached location are grouped under an empty label so the
 // caller can render them as "Unknown".
-func loadCountryCounts(ctx context.Context, rt *plugin.Runtime, since int64, limit int) ([]countPair, error) {
+func loadCountryCounts(ctx context.Context, rt *plugin.Runtime, w window, limit int) ([]countPair, error) {
 	db, err := rt.OpenPluginDatabase(ctx)
 	if err != nil {
 		return nil, err
 	}
 	visits := rt.DatabaseTableName(visitTable)
 	geo := rt.DatabaseTableName(geoTable)
+	where, args := prefixedClause(w, "v.")
+	args = append(args, limit)
 	query := rt.RebindSQL(ctx,
 		`SELECT COALESCE(g.country, '') AS country, COUNT(*) AS c FROM `+visits+` v `+
-			`LEFT JOIN `+geo+` g ON g.ip = v.ip WHERE v.created >= ? `+
+			`LEFT JOIN `+geo+` g ON g.ip = v.ip WHERE `+where+` `+
 			`GROUP BY COALESCE(g.country, '') ORDER BY c DESC LIMIT ?`)
-	rows, err := db.QueryContext(ctx, query, since, limit)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -229,20 +294,100 @@ func loadCountryCounts(ctx context.Context, rt *plugin.Runtime, since int64, lim
 	return out, rows.Err()
 }
 
-// loadRecentVisits returns the latest visits joined with cached locations.
-func loadRecentVisits(ctx context.Context, rt *plugin.Runtime, since int64, limit int) ([]visitRecord, error) {
+// loadCountryList returns the distinct resolved countries in the window ordered
+// by visit count, so the province selector can be populated from real data.
+func loadCountryList(ctx context.Context, rt *plugin.Runtime, w window) ([]string, error) {
 	db, err := rt.OpenPluginDatabase(ctx)
 	if err != nil {
 		return nil, err
 	}
 	visits := rt.DatabaseTableName(visitTable)
 	geo := rt.DatabaseTableName(geoTable)
+	where, args := prefixedClause(w, "v.")
+	query := rt.RebindSQL(ctx,
+		`SELECT g.country, COUNT(*) AS c FROM `+visits+` v `+
+			`JOIN `+geo+` g ON g.ip = v.ip WHERE `+where+` AND g.country <> '' `+
+			`GROUP BY g.country ORDER BY c DESC`)
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		var c int64
+		if err := rows.Scan(&name, &c); err != nil {
+			return nil, err
+		}
+		if trimmed(name) != "" {
+			out = append(out, name)
+		}
+	}
+	return out, rows.Err()
+}
+
+// loadRegionCounts groups visits within a country by region (province), for the
+// province distribution chart. Rows with an empty region are grouped as unknown.
+func loadRegionCounts(ctx context.Context, rt *plugin.Runtime, w window, country string, limit int) ([]countPair, error) {
+	db, err := rt.OpenPluginDatabase(ctx)
+	if err != nil {
+		return nil, err
+	}
+	visits := rt.DatabaseTableName(visitTable)
+	geo := rt.DatabaseTableName(geoTable)
+	where, args := prefixedClause(w, "v.")
+	args = append(args, country, limit)
+	query := rt.RebindSQL(ctx,
+		`SELECT COALESCE(g.region, '') AS region, COUNT(*) AS c FROM `+visits+` v `+
+			`JOIN `+geo+` g ON g.ip = v.ip WHERE `+where+` AND g.country = ? `+
+			`GROUP BY COALESCE(g.region, '') ORDER BY c DESC LIMIT ?`)
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []countPair
+	for rows.Next() {
+		var pair countPair
+		if err := rows.Scan(&pair.Label, &pair.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, pair)
+	}
+	return out, rows.Err()
+}
+
+// countVisits returns the total number of visit rows in the window, for paging.
+func countVisits(ctx context.Context, rt *plugin.Runtime, w window) (int64, error) {
+	db, err := rt.OpenPluginDatabase(ctx)
+	if err != nil {
+		return 0, err
+	}
+	table := rt.DatabaseTableName(visitTable)
+	where, args := w.clause()
+	var total int64
+	err = db.QueryRowContext(ctx, rt.RebindSQL(ctx, `SELECT COUNT(*) FROM `+table+` WHERE `+where), args...).Scan(&total)
+	return total, err
+}
+
+// loadRecentVisits returns a page of visits joined with cached locations,
+// newest first.
+func loadRecentVisits(ctx context.Context, rt *plugin.Runtime, w window, limit, offset int) ([]visitRecord, error) {
+	db, err := rt.OpenPluginDatabase(ctx)
+	if err != nil {
+		return nil, err
+	}
+	visits := rt.DatabaseTableName(visitTable)
+	geo := rt.DatabaseTableName(geoTable)
+	where, args := prefixedClause(w, "v.")
+	args = append(args, limit, offset)
 	query := rt.RebindSQL(ctx,
 		`SELECT v.id, v.created, v.ip, v.path, COALESCE(v.referer,''), COALESCE(v.user_agent,''), COALESCE(v.bot,''), `+
 			`COALESCE(g.country,''), COALESCE(g.region,''), COALESCE(g.city,'') `+
 			`FROM `+visits+` v LEFT JOIN `+geo+` g ON g.ip = v.ip `+
-			`WHERE v.created >= ? ORDER BY v.created DESC, v.id DESC LIMIT ?`)
-	rows, err := db.QueryContext(ctx, query, since, limit)
+			`WHERE `+where+` ORDER BY v.created DESC, v.id DESC LIMIT ? OFFSET ?`)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

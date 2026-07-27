@@ -138,8 +138,8 @@ func openGeoDB(ctx context.Context, rt *plugin.Runtime, file string) *sql.DB {
 // window and caches each result (including empty ones, so a miss is not retried
 // on every panel load). This is the cached-lazy strategy: each unique IP hits
 // the IP database at most once, no matter how many visits it made.
-func resolveUnresolved(ctx context.Context, rt *plugin.Runtime, file string, since int64) {
-	ips, err := distinctUnresolvedIPs(ctx, rt, since, 2000)
+func resolveUnresolved(ctx context.Context, rt *plugin.Runtime, file string, w window) {
+	ips, err := distinctUnresolvedIPs(ctx, rt, w, 2000)
 	if err != nil || len(ips) == 0 {
 		return
 	}
