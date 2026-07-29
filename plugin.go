@@ -34,6 +34,7 @@ func (visitorLogger) Info() plugin.PluginInfo {
 	return plugin.PluginInfo{
 		Name:             pluginName,
 		Version:          "0.1.0",
+		Author:           "GopherInk",
 		Description:      "Record front-end visits and analyze traffic, resolving IP geolocation on demand.",
 		Homepage:         "https://gopherink.nekopara.uk",
 		RequireGopherInk: "0.5.0",
@@ -101,7 +102,7 @@ func (visitorLogger) ConfigSchema() []plugin.FieldSchema {
 			Min: "1", Max: "3650", Step: "1", Description: "Records older than this many days are removed when auto-clean is on.",
 			ShowWhenField: "auto_clean", ShowWhenValue: "1"},
 		{Name: "bot_list", Label: "Crawler keywords", Group: "Recording Rules", Type: plugin.FieldTextarea,
-			Default: "bot\nspider\ncrawl\nslurp\nbaiduspider\ngooglebot\nbingbot\nsogou\nyandex",
+			Default:     "bot\nspider\ncrawl\nslurp\nbaiduspider\ngooglebot\nbingbot\nsogou\nyandex",
 			Description: "One case-insensitive User-Agent keyword per line. A visit whose UA contains any keyword is treated as a crawler.", Wide: true},
 		{Name: "ignore_ips", Label: "Ignored IP addresses", Group: "Recording Rules", Type: plugin.FieldTextarea,
 			Description: "One rule per line. Supports exact (192.168.1.1), wildcard (192.168.*.*), and CIDR (10.0.0.0/8). IPv4 and IPv6.", Wide: true},
